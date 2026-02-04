@@ -1,1 +1,36 @@
+# Python
 __pycache__
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.so
+*.egg
+*.egg-info
+dist/
+build/
+
+# Environment variables
+.env
+.env.local
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Data and indexes
+data/document_index/
+*.db
+*.sqlite
+
+# Logs
+logs/
+*.log
+
+# Cache
+.cache/
+
+# UV lock file (use requirements.txt instead)
+uv.lock
