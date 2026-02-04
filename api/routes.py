@@ -2,7 +2,8 @@
 
 import cv2
 import numpy as np
-from fastapi import APIRouter, UploadFile, File, HTTPException
+from fastapi import APIRouter, UploadFile, File, HTTPException, Form
+from pathlib import Path
 from loguru import logger
 
 from vision.face_recognition import FaceEmbedder
@@ -10,9 +11,10 @@ from identity.identity_repository import IdentityRepository
 from data.user_db import UserDatabase
 from rag.query_engine import build_query_engine, QueryEngineError
 
+
 router = APIRouter()
 
-# --- Initialize services ONCE (important) ---
+# Initialize services at module level
 try:
     face_embedder = FaceEmbedder()
     
@@ -26,49 +28,144 @@ try:
     query_engine = build_query_engine()
     logger.success("✅ All services initialized successfully")
     
-except QueryEngineError as e:
-    logger.error(f"Failed to initialize query engine: {e}")
-    logger.warning("Application will run without RAG functionality")
-    query_engine = None
-    
 except Exception as e:
     logger.error(f"Failed to initialize services: {e}")
-    raise
+    face_embedder = None
+    identity_repo = None
+    user_db = None
+    query_engine = None
+
+
+@router.post("/enroll")
+async def enroll_user(
+    file: UploadFile = File(...),
+    user_id: str = Form(...),
+    name: str = Form(...),
+    role: str = Form(...),
+    access_level: str = Form(...)
+):
+    """
+    Enroll a new user in the face recognition system.
+    
+    Args:
+        file: Profile image containing user's face
+        user_id: Unique user identifier
+        name: Full name
+        role: User role (e.g., "Engineer", "Manager")
+        access_level: STANDARD | ELEVATED | RESTRICTED
+    
+    Returns:
+        Enrollment confirmation with user details
+    """
+    logger.info(f"Enrollment request for user: {user_id}")
+    
+    try:
+        # Validate access level
+        valid_levels = ["STANDARD", "ELEVATED", "RESTRICTED"]
+        if access_level not in valid_levels:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid access_level. Must be one of: {', '.join(valid_levels)}"
+            )
+        
+        # Check if user already exists
+        existing_user = user_db.get_user(user_id)
+        if existing_user:
+            logger.warning(f"User {user_id} already exists")
+            raise HTTPException(
+                status_code=409,
+                detail=f"User '{user_id}' already exists in the system"
+            )
+        
+        # Read and decode image
+        logger.info(f"Processing uploaded file: {file.filename}")
+        contents = await file.read()
+        nparr = np.frombuffer(contents, np.uint8)
+        image = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        
+        if image is None:
+            logger.error("Failed to decode image")
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid image file. Please upload a valid JPEG or PNG image."
+            )
+        
+        # Generate face embedding
+        logger.info("Generating face embedding...")
+        embedding = face_embedder.get_embedding(image)
+        
+        if embedding is None:
+            logger.warning("No face detected in uploaded image")
+            raise HTTPException(
+                status_code=400,
+                detail="No face detected in image. Please provide a clear frontal face photo."
+            )
+        
+        logger.success(f"Face embedding generated: shape={embedding.shape}")
+        
+        # Store embedding in vector database
+        identity_repo.vector_store.add_embedding(user_id, embedding)
+        logger.info(f"Embedding added to vector store")
+        
+        # Save vector store to disk
+        vector_store_path = "data/face_embeddings/face_vectors"
+        Path("data/face_embeddings").mkdir(parents=True, exist_ok=True)
+        identity_repo.vector_store.save(vector_store_path)
+        logger.success(f"Vector store saved to {vector_store_path}")
+        
+        # Store user metadata in SQLite
+        user_db.add_user(user_id, name, role, access_level)
+        logger.success(f"User metadata saved to database")
+        
+        logger.success(f"✅ User enrolled successfully: {user_id} ({name})")
+        
+        return {
+            "status": "success",
+            "message": f"User '{name}' enrolled successfully",
+            "user": {
+                "user_id": user_id,
+                "name": name,
+                "role": role,
+                "access_level": access_level
+            },
+            "embedding_shape": list(embedding.shape)
+        }
+        
+    except HTTPException:
+        raise
+        
+    except Exception as e:
+        logger.exception(f"Unexpected error during enrollment: {e}")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Internal server error: {str(e)}"
+        )
 
 
 @router.post("/recognize")
 async def recognize_user(file: UploadFile = File(...)):
     """
-    Full pipeline: Image -> Face -> Identity -> User DB -> RAG Decision
+    Recognize a user from their face and check security clearance.
     
     Args:
-        file: Uploaded image file
+        file: Image file containing user's face
         
     Returns:
-        Recognition result with security decision
-        
-    Raises:
-        HTTPException: For various error conditions
+        Recognition result with user details and security decision
     """
+    logger.info(f"Processing uploaded file: {file.filename}")
+    
     try:
-        # --- Read and validate image ---
-        logger.info(f"Processing uploaded file: {file.filename}")
-        
-        image_bytes = await file.read()
-        
-        if not image_bytes:
-            raise HTTPException(
-                status_code=400,
-                detail="Empty file uploaded"
-            )
-        
-        np_img = np.frombuffer(image_bytes, np.uint8)
-        image = cv2.imdecode(np_img, cv2.IMREAD_COLOR)
+        # --- Image processing ---
+        contents = await file.read()
+        nparr = np.frombuffer(contents, np.uint8)
+        image = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
 
         if image is None:
+            logger.error("Failed to decode image")
             raise HTTPException(
                 status_code=400,
-                detail="Invalid image format. Please upload a valid image file (jpg, png, etc.)"
+                detail="Invalid image file"
             )
 
         # --- Face embedding ---
@@ -80,12 +177,12 @@ async def recognize_user(file: UploadFile = File(...)):
                 status_code=500,
                 detail=f"Face processing error: {str(e)}"
             )
-        
+
         if embedding is None:
             logger.info("No face detected in image")
             return {
-                "status": "NO_FACE_DETECTED",
-                "message": "No face found in image. Please ensure the image contains a clear, visible face.",
+                "status": "NO_FACE",
+                "message": "No face detected in the image",
             }
 
         # --- Identity matching ---
