@@ -4,13 +4,16 @@ from loguru import logger
 
 
 class IdentityMatcher:
-    def __init__(self, vector_store: FaceVectorStore, threshold: float = 1.0):
+    def __init__(self, vector_store: FaceVectorStore, threshold: float = 0.3):
         """
         Identity matcher using similarity threshold.
 
         Args:
             vector_store (FaceVectorStore): FAISS vector store
-            threshold (float): Distance threshold
+            threshold (float): Distance threshold (lower = stricter matching)
+                              Recommended for FaceNet:
+                              - 0.5-0.6: Balanced (recommended)
+                              - 0.7+: Lenient (may cause false positives)
         """
         self.vector_store = vector_store
         self.threshold = threshold

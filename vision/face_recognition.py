@@ -1,6 +1,8 @@
 import cv2
 import numpy as np
 import onnxruntime as ort
+import torch
+from facenet_pytorch import InceptionResnetV1
 from pathlib import Path
 from typing import Optional, Dict, List, Tuple
 from loguru import logger
@@ -255,45 +257,44 @@ class FaceAligner:
 
 
 class FaceEmbedder:
-    """Complete face recognition pipeline."""
+    """Complete face recognition pipeline using FaceNet."""
     
     def __init__(
         self, 
         detection_model: str = "models/scrfd_2.5g.onnx",
-        embedding_model: str = "models/arcface.onnx"
+        device: str = "cpu"
     ):
         logger.info("Initializing face recognition pipeline...")
         
         self.detector = SCRFDDetector(detection_model)
-        self.aligner = FaceAligner()
-        
-        if not Path(embedding_model).exists():
-            raise FileNotFoundError(f"Embedding model not found: {embedding_model}")
+        self.aligner = FaceAligner(output_size=(160, 160))  # FaceNet uses 160x160
+        self.device = torch.device(device)
         
         try:
-            self.session = ort.InferenceSession(
-                embedding_model,
-                providers=["CPUExecutionProvider"]
-            )
-            self.input_name = self.session.get_inputs()[0].name
-            logger.success(f"✅ Face embedder loaded")
+            # Load pretrained FaceNet model (vggface2)
+            self.model = InceptionResnetV1(pretrained='vggface2').eval().to(self.device)
+            logger.success(f"✅ FaceNet (vggface2) loaded on {device}")
         except Exception as e:
-            logger.error(f"Failed to load embedding model: {e}")
+            logger.error(f"Failed to load FaceNet model: {e}")
             raise
         
         logger.success("✅ Face recognition pipeline ready")
     
-    def _preprocess_face(self, face_img: np.ndarray) -> np.ndarray:
-        """Preprocess aligned face for embedding."""
-        face_img = cv2.resize(face_img, (112, 112))
+    def _preprocess_face(self, face_img: np.ndarray) -> torch.Tensor:
+        """Preprocess aligned face for FaceNet embedding."""
+        # FaceNet expects 160x160 (already done by aligner)
         face_img = cv2.cvtColor(face_img, cv2.COLOR_BGR2RGB)
         face_img = face_img.astype(np.float32)
         
-        # ArcFace normalization: (x - 127.5) / 128.0
+        # FaceNet normalization: (x - 127.5) / 128.0
         face_img = (face_img - 127.5) / 128.0
         
-        # Add batch dimension - model expects (batch, height, width, channels)
-        return face_img[np.newaxis, ...]
+        # Transpose to CHW format: (H, W, C) -> (C, H, W)
+        face_img = np.transpose(face_img, (2, 0, 1))
+        
+        # Convert to PyTorch tensor and add batch dimension
+        face_tensor = torch.from_numpy(face_img).unsqueeze(0).to(self.device)
+        return face_tensor
     
     def get_embedding(self, image: np.ndarray) -> Optional[np.ndarray]:
         """Get face embedding from image."""
@@ -315,15 +316,19 @@ class FaceEmbedder:
             if aligned is None:
                 return None
             
-            blob = self._preprocess_face(aligned)
-            embedding = self.session.run(None, {self.input_name: blob})[0]
-            embedding = embedding[0]
+            # Preprocess and get embedding
+            face_tensor = self._preprocess_face(aligned)
             
-            # Normalize
+            with torch.no_grad():
+                embedding = self.model(face_tensor)
+            
+            # Convert to numpy and normalize
+            embedding = embedding.cpu().numpy()[0]
             norm = np.linalg.norm(embedding)
             if norm > 0:
                 embedding = embedding / norm
             
+            logger.debug(f"Generated embedding: shape={embedding.shape}, norm={np.linalg.norm(embedding):.4f}")
             return embedding
             
         except Exception as e:
