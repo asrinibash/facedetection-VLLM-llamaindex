@@ -103,6 +103,15 @@ async def enroll_user(
         
         logger.success(f"Face embedding generated: shape={embedding.shape}")
         
+        # Check if this face already exists
+        identity_result = identity_repo.matcher.identify(embedding)
+        if identity_result["status"] == "KNOWN":
+            existing_user = user_db.get_user(identity_result["user_id"])
+            raise HTTPException(
+                status_code=409,
+                detail=f"This face is already enrolled as '{existing_user['name']}' (user_id: {identity_result['user_id']})"
+            )   
+        
         # Store embedding in vector database
         identity_repo.vector_store.add_embedding(user_id, embedding)
         logger.info(f"Embedding added to vector store")
@@ -232,24 +241,24 @@ async def recognize_user(file: UploadFile = File(...)):
         
         rag_decision = "RAG system unavailable - manual review required"
         
-        if query_engine is not None:
-            try:
-                logger.info(f"Querying RAG for user: {user_id}")
-                rag_response = query_engine.query(question)
-                rag_decision = str(rag_response)
-                logger.success("RAG query completed successfully")
+        # if query_engine is not None:
+        #     try:
+        #         logger.info(f"Querying RAG for user: {user_id}")
+        #         rag_response = query_engine.query(question)
+        #         rag_decision = str(rag_response)
+        #         logger.success("RAG query completed successfully")
                 
-            except QueryEngineError as e:
-                logger.error(f"RAG query failed: {e}")
-                rag_decision = f"RAG Error: {str(e)} - Manual review required"
+        #     except QueryEngineError as e:
+        #         logger.error(f"RAG query failed: {e}")
+        #         rag_decision = f"RAG Error: {str(e)} - Manual review required"
                 
-            except Exception as e:
-                logger.error(f"Unexpected RAG error: {e}")
-                rag_decision = "RAG system error - Manual review required"
-        else:
-            logger.warning("RAG system not initialized - skipping security check")
+        #     except Exception as e:
+        #         logger.error(f"Unexpected RAG error: {e}")
+        #         rag_decision = "RAG system error - Manual review required"
+        # else:
+        #     logger.warning("RAG system not initialized - skipping security check")
 
-        logger.success(f"Recognition complete for user: {user_id}")
+        # logger.success(f"Recognition complete for user: {user_id}")
         
         return {
             "status": "KNOWN_USER",
